@@ -1,4 +1,6 @@
+import Carbon
 import CoreGraphics
+import Foundation
 
 /// CGEventTap 콜백. 메인 런루프에 붙이므로 항상 메인 스레드에서 호출된다.
 ///
@@ -36,6 +38,10 @@ final class EventTap {
     private let handler: Handler
     private var machPort: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var lastCallbackAt: Date?
+    private var tapStartedAt: Date?
+    private var rebuiltAt: Date?
+    private var health = EventTapHealth.RecoveryState()
 
     init(handler: @escaping Handler) {
         self.handler = handler
@@ -45,6 +51,7 @@ final class EventTap {
     @discardableResult
     func start() -> Bool {
         guard machPort == nil else { return true }
+        if tapStartedAt == nil { tapStartedAt = Date() }
 
         // 마우스 눌림도 받는다. 스위처가 열려 있을 때 바깥을 클릭하면 취소해야 하는데,
         // 오버레이 밖에서 일어나는 클릭은 패널이 알 방법이 없다.
@@ -79,6 +86,14 @@ final class EventTap {
     }
 
     func stop() {
+        invalidatePort()
+        tapStartedAt = nil
+        lastCallbackAt = nil
+        rebuiltAt = nil
+        health = EventTapHealth.RecoveryState()
+    }
+
+    private func invalidatePort() {
         guard let machPort else { return }
         CGEvent.tapEnable(tap: machPort, enable: false)
         if let runLoopSource {
@@ -89,7 +104,48 @@ final class EventTap {
         runLoopSource = nil
     }
 
+    /// 회차 취소 여부는 상태를 가진 Controller가 정한다.
+    func checkHealth() -> Int {
+        guard let tapStartedAt else { return 0 }
+        let now = Date()
+        let isSecureInput = IsSecureEventInputEnabled()
+        // 보안 입력에서는 시스템 조회도 생략하고 누적 근거를 버린다.
+        let systemElapsed = isSecureInput ? 0 : min(
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged)
+        )
+        let callbackElapsed = now.timeIntervalSince(lastCallbackAt ?? tapStartedAt)
+        let checks = health.observe(now: now, secondsSinceSystemInput: systemElapsed,
+            secondsSinceOurCallback: callbackElapsed, isSecureInput: isSecureInput)
+        if checks > 0 {
+            let mismatchElapsed = now.timeIntervalSince(health.mismatchSince ?? now)
+            Log.input.notice(
+                "이벤트 탭 귀먹음 — 시스템 입력 \(systemElapsed, privacy: .public)초 전 · 콜백 \(callbackElapsed, privacy: .public)초 전 · 어긋남 \(mismatchElapsed, privacy: .public)초 지속 · 확인 \(checks)회"
+            )
+        }
+        return checks
+    }
+
+    func rebuild() {
+        let now = Date()
+        health.didAttemptRecovery(at: now)
+        // 생성만으로 누락 근거를 지우면, 입력이 더 없는 장애는 다음 재시도에 도달하지 못한다.
+        invalidatePort()
+        if start() {
+            rebuiltAt = now
+            Log.input.notice("이벤트 탭 다시 만듦 — 생성 성공")
+        } else {
+            rebuiltAt = nil
+            Log.input.notice(
+                "이벤트 탭 재생성 실패 — \(self.health.recoveryAttempts)회 연속 · 다음 시도 \(self.health.recoveryDelay, privacy: .public)초 뒤"
+            )
+        }
+    }
+
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Decision {
+        let now = Date()
+        lastCallbackAt = now
+        health.clearMismatch()
         // 시스템은 탭이 너무 느리거나 사용자 입력이 몰리면 탭을 꺼버린다.
         // 되살리지 않으면 어느 순간 조용히 동작을 멈춘다.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -98,6 +154,12 @@ final class EventTap {
                 Log.input.notice("이벤트 탭이 비활성화되어 재활성화함")
             }
             return .pass
+        }
+        // 비활성화 알림은 실제 입력 수신의 증거가 아니다.
+        health.receivedCallback()
+        if let rebuiltAt {
+            Log.input.notice("이벤트 탭 복구 확인 — 재생성 \(now.timeIntervalSince(rebuiltAt), privacy: .public)초 만에 첫 콜백")
+            self.rebuiltAt = nil
         }
         return handler(type, event)
     }

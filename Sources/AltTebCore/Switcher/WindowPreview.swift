@@ -35,8 +35,15 @@ final class WindowPreview {
     private static let holdInterval = 25
     private static let holdAttempts = 60
 
+    /// 계측 로그의 비율 단위를 기존 백분율로 유지한다.
+    private static let percentageMultiplier: CGFloat = 100
+
     private let panel = PreviewPanel()
     private let thumbnails: ThumbnailStore
+    // 재촬영 결과는 캐시에 없으므로 실제 띄운 그림의 크기를 따로 기억한다.
+    private var displayedImagePixelSize: CGSize?
+    // 자리 조회는 매 틱 반복되므로 같은 회차의 사라짐 로그는 한 번만 남긴다.
+    private var hasLoggedMissingWindow = false
 
     /// 선택 중인 창을 계속 다시 찍는 작업.
     private var refreshTask: Task<Void, Never>?
@@ -52,6 +59,7 @@ final class WindowPreview {
     /// 새 회차를 시작한다. 지난 회차에서 붙들어 두었던 미리보기를 걷는다.
     func restart() {
         hide()
+        hasLoggedMissingWindow = false
     }
 
     /// 그 창의 미리보기를 띄운다. `window`가 nil이면 접는다.
@@ -59,7 +67,7 @@ final class WindowPreview {
         refreshTask?.cancel()
 
         guard Preferences.shared.previewSelectedWindow, let window else {
-            panel.hide()
+            hidePanel()
             return
         }
 
@@ -85,7 +93,7 @@ final class WindowPreview {
     func hide() {
         holdTask?.cancel()
         holdTask = nil
-        panel.hide()
+        hidePanel()
     }
 
     // MARK: - 그리기
@@ -104,13 +112,79 @@ final class WindowPreview {
         below switcher: NSWindow,
         in snapshot: WindowServerSnapshot
     ) {
-        guard let capture = thumbnails.cached(for: window),
-              let frame = frame(for: window, in: snapshot)
-        else {
-            panel.hide()
+        let capture = thumbnails.cached(for: window)
+        let place = frame(for: window, in: snapshot)
+        guard let capture, let place else {
+            // 계측 — 미리보기가 안 뜬 이유를 구분한다. 캐시가 빈 것과 자리를 모르는 것은 다른 문제다.
+            Log.switcher.debug(
+                """
+                미리보기 접음 — 그림 \(capture == nil ? "없음" : "있음", privacy: .public) · \
+                자리 \(place == nil ? "모름" : "있음", privacy: .public) · \
+                창번호 \(window.windowID.map(String.init) ?? "없음", privacy: .public) · \
+                \(window.ownerName, privacy: .public)
+                """
+            )
+            if place == nil { logMissingWindow(window) }
+            hidePanel()
             return
         }
-        panel.show(image: capture.image, windowFrame: frame, identity: window.id, below: switcher)
+        show(image: capture.image, frame: place, of: window, below: switcher)
+    }
+
+    private func show(image: CGImage, frame: CGRect, of window: WindowInfo, below switcher: NSWindow) {
+        let size = CGSize(width: image.width, height: image.height)
+        let skew = PreviewGeometry.aspectSkew(imagePixelSize: size, windowFrame: frame)
+        guard PreviewGeometry.matchesAspect(skew: skew) else {
+            logAspect(skew: skew, imagePixelSize: size, frame: frame, of: window)
+            hidePanel()
+            return
+        }
+        displayedImagePixelSize = size
+        // 계측 — `미리보기 자리` 는 자리가 바뀔 때만 찍혀 '안 뜬 것'과 구분되지 않는다.
+        Log.switcher.debug(
+            """
+            미리보기 띄움 — 창번호 \(window.windowID.map(String.init) ?? "없음", privacy: .public) · \
+            \(window.ownerName, privacy: .public)
+            """
+        )
+        panel.show(image: image, windowFrame: frame, identity: window.id, below: switcher)
+    }
+
+    private func hidePanel() {
+        displayedImagePixelSize = nil
+        panel.hide()
+    }
+
+    private func logMissingWindow(_ window: WindowInfo) {
+        guard let windowID = window.windowID, !hasLoggedMissingWindow else { return }
+        hasLoggedMissingWindow = true
+        Log.switcher.debug("창 사라짐 — 창번호 \(windowID, privacy: .public) · \(window.ownerName, privacy: .public)")
+    }
+
+    private func follow(_ frame: CGRect, of window: WindowInfo) {
+        if let size = displayedImagePixelSize {
+            let skew = PreviewGeometry.aspectSkew(imagePixelSize: size, windowFrame: frame)
+            guard PreviewGeometry.matchesAspect(skew: skew) else {
+                logAspect(skew: skew, imagePixelSize: size, frame: frame, of: window)
+                hidePanel()
+                return
+            }
+        }
+        panel.follow(frame, identity: window.id)
+    }
+
+    private func logAspect(skew: CGFloat, imagePixelSize: CGSize, frame: CGRect, of window: WindowInfo) {
+        let percentage = skew.isFinite
+            ? String(format: "%.0f", (skew * Self.percentageMultiplier).rounded(.towardZero))
+            : "계산 불가"
+        Log.switcher.debug(
+            """
+            미리보기 비율 어긋남 \(percentage, privacy: .public)% — \
+            그림 \(imagePixelSize.width, privacy: .public)x\(imagePixelSize.height, privacy: .public) · \
+            자리 \(frame.width, privacy: .public)x\(frame.height, privacy: .public) · \
+            \(window.ownerName, privacy: .public)
+            """
+        )
     }
 
     private func startRefreshing(_ window: WindowInfo, below switcher: NSWindow) {
@@ -121,46 +195,51 @@ final class WindowPreview {
                 guard !Task.isCancelled, let self else { return }
 
                 // 띄워 둔 미리보기는 자리를 자주 맞춘다. 창이 움직이면 뒤따라가야 한다.
-                if let frame = frame(for: window, in: WindowServerSnapshot()) {
-                    panel.follow(frame, identity: window.id)
+                guard let currentFrame = frame(for: window, in: WindowServerSnapshot()) else {
+                    hidePanel()
+                    logMissingWindow(window)
+                    continue
                 }
+                follow(currentFrame, of: window)
 
                 // 아직 못 띄웠으면 매번 찍어 본다. 그림이 도착하는 순간이 곧 미리보기가 뜨는
                 // 순간이라 늦추면 그대로 지연이 된다.
                 tick += 1
                 guard tick % (panel.hasImage ? Self.capturesEvery : 1) == 0 else { continue }
-                await recapture(window, below: switcher)
+                await recapture(window, frame: currentFrame, below: switcher)
             }
         }
     }
 
-    private func recapture(_ window: WindowInfo, below switcher: NSWindow) async {
+    private func recapture(_ window: WindowInfo, frame captureFrame: CGRect, below switcher: NSWindow) async {
         guard let windowID = window.windowID else { return }
 
         // 못 찍었으면 있던 그림을 그대로 둔다. 한 번 실패했다고 미리보기가 깜빡이면 안 된다.
         // 한 번도 못 찍은 창이면 애초에 띄우지 않았으므로 여기서 접을 것도 없다.
-        guard let image = await thumbnails.capture(windowID, named: window.ownerName) else { return }
+        guard let image = await thumbnails.capture(windowID, named: window.ownerName, frame: captureFrame) else { return }
         // 찍는 데 10~30ms가 드는 사이 창이 움직였을 수 있어 자리는 지금 다시 묻는다.
-        guard !Task.isCancelled, let frame = frame(for: window, in: WindowServerSnapshot()) else { return }
+        // 선택이 바뀌어 취소된 앞 작업이 새 선택의 패널을 지우면 안 된다.
+        guard !Task.isCancelled else { return }
+        guard let frame = frame(for: window, in: WindowServerSnapshot()) else {
+            hidePanel()
+            logMissingWindow(window)
+            return
+        }
 
-        panel.show(image: image, windowFrame: frame, identity: window.id, below: switcher)
+        show(image: image, frame: frame, of: window, below: switcher)
     }
 
     // MARK: - 어디에 그리는가
 
     /// 미리보기를 놓을 자리. 알 수 없으면 nil이고, 그러면 미리보기를 띄우지 않는다.
     ///
-    /// **창에게 직접 묻는 것을 우선한다.** 찍을 때 알아 둔 자리를 쓰면 창이 움직인 뒤에도 옛
-    /// 자리에 남고, 캡처가 실패하는 앱은 자리조차 못 구한다.
-    ///
-    /// 창이 없는 앱은 창 번호도 크기도 캐시도 없어 자연히 nil이 된다. **그 경우를 따로 가르지
-    /// 않는다** — 자리를 모르면 그릴 수 없다는 하나의 규칙으로 충분하다.
+    /// 번호가 있는 창은 전체 목록의 답이 최종이다. 옛 자리로 물러나면 사라진 창의 그림이 남는다.
     private func frame(for window: WindowInfo, in snapshot: WindowServerSnapshot) -> CGRect? {
-        if let windowID = window.windowID, let live = snapshot.frame(of: windowID) {
-            return live
-        }
-        if window.frame.width > 0 { return window.frame }
-        return thumbnails.cached(for: window)?.frame
+        PreviewGeometry.place(
+            windowID: window.windowID,
+            liveFrame: window.windowID.flatMap { snapshot.frame(of: $0) },
+            recordedFrame: window.frame,
+            cachedFrame: thumbnails.cached(for: window)?.frame)
     }
 
     // MARK: - 전환이 끝나기를 기다리기
@@ -177,7 +256,7 @@ final class WindowPreview {
                 guard !Task.isCancelled else { return }
                 if WindowActivator.hasArrived(window) { break }
             }
-            self?.panel.hide()
+            self?.hidePanel()
         }
     }
 }

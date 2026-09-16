@@ -3,11 +3,8 @@ import CoreGraphics
 
 /// 창 썸네일을 캡처하고 보관한다.
 ///
-/// 캡처는 창 번호로 WindowServer에 곧바로 요청한다(`WindowServerCapture`). ScreenCaptureKit을
-/// 쓰지 않는 이유는 **캡처하려면 `SCShareableContent` 목록에 그 창이 올라와 있어야 하기**
-/// 때문이다. 그 목록을 가져오는 데만 수백 밀리초가 걸려 스위처를 처음 열 때 미리보기가 늦고,
-/// 목록에 창이 있어도 캡처가 실패하는 앱이 있었다(GitHub Desktop). 창 번호로 직접 뜨면
-/// 목록을 거치지 않아 두 문제가 함께 사라진다.
+/// 한 화면 안의 창은 목록 조회 없이 WindowServer로 직접 뜬다. 온전히 들어가지 않으면
+/// 직접 캡처가 조각만 내주므로 그 창에만 ScreenCaptureKit의 목록 조회 비용을 치른다.
 @MainActor
 final class ThumbnailStore {
     /// 캡처 결과.
@@ -48,20 +45,35 @@ final class ThumbnailStore {
     /// 고쳐져 서로 어긋난다.
     ///
     /// 한 장에 10~30ms가 든다. 메인 스레드에서 하면 스위처가 멈춘 것처럼 보이므로 배경에서 뜬다.
-    func capture(_ windowID: CGWindowID, named owner: String) async -> CGImage? {
-        let image = await Task.detached(priority: .userInitiated) {
-            WindowServerCapture.image(of: windowID)
-        }.value
-
-        guard let image else {
-            Log.thumbnails.debug("[캡처] \(owner, privacy: .public): 실패 — 창 \(windowID)")
+    func capture(_ windowID: CGWindowID, named owner: String, frame: CGRect) async -> CGImage? {
+        let useFullCapture = PreviewGeometry.needsFullCapture(
+            windowFrame: frame,
+            screenFrames: NSScreen.screens.map { AccessibilityGeometry.frame(from: $0.frame) })
+        let started = ProcessInfo.processInfo.systemUptime
+        var path = "기존 경로"
+        var image: CGImage?
+        if useFullCapture {
+            if let full = await WindowServerCapture.fullImage(of: windowID), CaptureQuality.hasContent(full) {
+                image = full
+                path = "한 화면에 안 들어감 — 대체 경로"
+            } else {
+                path = "대체 경로 실패 — 기존 경로로 물러남"
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        if image == nil {
+            image = await Task.detached(priority: .userInitiated) {
+                WindowServerCapture.image(of: windowID)
+            }.value
+        }
+        guard !Task.isCancelled else { return nil }
+        let elapsed = String(format: "%.1f", (ProcessInfo.processInfo.systemUptime - started) * 1000)
+        // 두 경로 모두 내용이 지워진 껍데기는 내주지 않는다.
+        guard let image, CaptureQuality.hasContent(image) else {
+            Log.thumbnails.debug("[캡처] \(owner, privacy: .public): \(path, privacy: .public) 실패·빈 화면 (\(elapsed, privacy: .public)ms, 창 \(windowID))")
             return nil
         }
-        // 내용이 지워진 껍데기 창은 내주지 않는다. 그대로 쓰면 회색 사각형이 미리보기에 뜬다.
-        guard CaptureQuality.hasContent(image) else {
-            Log.thumbnails.debug("[캡처] \(owner, privacy: .public): 빈 화면 — 창 \(windowID)")
-            return nil
-        }
+        Log.thumbnails.debug("[캡처] \(owner, privacy: .public): \(path, privacy: .public) \(image.width)x\(image.height) (\(elapsed, privacy: .public)ms, 창 \(windowID))")
         return image
     }
 
@@ -96,7 +108,7 @@ final class ThumbnailStore {
                 for window in chunk {
                     guard let windowID = window.windowID else { continue }
                     group.addTask { [self] in
-                        (window, await capture(windowID, named: window.ownerName))
+                        (window, await capture(windowID, named: window.ownerName, frame: window.frame))
                     }
                 }
 

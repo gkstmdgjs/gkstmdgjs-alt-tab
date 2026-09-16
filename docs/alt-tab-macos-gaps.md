@@ -32,8 +32,8 @@
 | 14 | 설정 마이그레이션이 없다 | — | 남음(아직 불필요) |
 | 15 | 백그라운드 캡처를 끌 수 없다 | 미측정 | 남음 |
 | 16 | 트리거 키가 Tab 고정이다 | — | 남음(작음) |
-| 5 | 창 상태 변화를 앱이 알려줄 때만 안다 | 미측정 | 남음(큼) |
-| 6 | Space 개념이 없다 | 미측정 | 남음(큼) |
+| 5 | 창 상태 변화를 앱이 알려줄 때만 안다 | 구독 코드 0건(코드로 확인) | 남음(큼) |
+| 6 | Space 개념이 없다 | AX가 전체 화면 창을 빠뜨림(1표본) | 남음(큼) |
 
 측정값은 `docs/verified-system-behaviors.md`에 있고, `--selftest`가 돌 때마다 다시 잰다.
 
@@ -183,6 +183,14 @@ alt-tab은 `SLSRegisterConnectionNotifyProc`으로 WindowServer 알림을 직접
 
 우리의 보완책은 재스캔이다. 시작 2초 뒤 한 번(`WindowRegistry.followUpScanDelay`), 앱이 활성화될 때마다 한 번. 그 사이의 변화는 스위처를 열 때까지 모른다.
 
+**화면 구성 변경도 구독하지 않는다**(2026-09-11 탐색 테스트 2차, 코드로 확인). `Sources` 전체에
+`displayReconfiguration` · `didChangeScreenParametersNotification` ·
+`CGDisplayRegisterReconfigurationCallback`이 **한 건도 없다.** 배치가 바뀌면 `ThumbnailStore`가
+캡처할 때마다 읽는 `NSScreen.screens`와 다음 회차의 패널 배치 계산이 알아서 새 값을 쓰는 데
+의존한다. **잘못된 배치를 실제로 관측하지는 못했으므로 결함으로 올리지 않는다** — 모니터를
+원격으로 뺄 수 없고, 배치·배율을 바꾸면 OS가 사용자 창을 재배치해 "사용자 창을 건드리지 않는다"는
+제약과 부딪혔다. 사람이 직접 재는 절차는 `specs/tests/탐색-테스트-2차-2026-09-11.md` §4-H'에 있다.
+
 **도입하면** — 진실의 원천을 바꾸는 일이라 창 목록 전체가 영향받는다. 그리고 `SLSRegisterConnectionNotifyProc`은 `@_silgen_name`이든 dlsym이든 **비공개 심볼 하나에 창 목록 전체를 매다는 것**이라 규칙 4번의 "물러날 길"을 어떻게 둘지가 먼저다. 지금 구조를 유지한 채 얻을 수 있는 것은 아니다.
 
 ---
@@ -201,7 +209,17 @@ alt-tab에는 Space가 전면적으로 있다.
 
 우리에게 **당장 문제가 되는 것은 원 Space 복원 하나다.** `FrontWindow.raise`는 전역 front를 바꾸므로, 다른 Space에 그 앱의 창이 있으면 그 Space의 front까지 우리 앱으로 바뀐다. 나중에 그 Space로 돌아가면 엉뚱한 창이 떠 있다. 다중 Space를 쓰지 않으면 드러나지 않는다.
 
-**도입하면** — 새 축이다. 최소한으로 하려면 원 Space 복원만 떼어 올 수 있는데, 그것도 `CGSManagedDisplayGetCurrentSpace`·`SLSSpaceSetFrontPSN` 두 심볼이 더 필요하다. 먼저 잴 것: 다중 Space에서 실제로 오염이 나는지.
+**처음 쟀다 — 목록에서 창이 빠진다**(2026-09-11 탐색 테스트 2차). 창 둘을 가진 자체 시험 앱에서
+한쪽을 네이티브 전체 화면으로 다른 Space에 두자, `kAXWindowsAttribute`가 **성공 응답으로 한 개만**
+답했다. AltTeb은 `AX 1 → 대상 1`로 기록해 전체 화면 창을 목록에 넣지 못했다. 원문은
+`docs/verified-system-behaviors.md`의 "AX는 앱의 창을 일부만 답할 수 있다"에 있다.
+
+이것이 이 격차의 **가장 값싼 증상**이다. Space를 도입하지 않고도 줄일 수 있는 여지가 있다 —
+지금 `AccessibilitySource`는 AX가 **하나라도** 답하면 WindowServer를 보지 않는데, 그 조건이
+"AX가 0개"만 폴백으로 다루기 때문이다. 다만 두 소스를 합치면 **같은 창이 둘로 보이는 문제**가
+따라오므로 `WindowInfo.Identity`와 함께 설계해야 한다. 한 표본이고 실제 앱 빈도는 미측정이다.
+
+**도입하면** — 새 축이다. 최소한으로 하려면 원 Space 복원만 떼어 올 수 있는데, 그것도 `CGSManagedDisplayGetCurrentSpace`·`SLSSpaceSetFrontPSN` 두 심볼이 더 필요하다. 먼저 잴 것: 다중 Space에서 실제로 오염이 나는지. 그리고 AX 부분 응답이 전체 화면 말고도 일어나는지.
 
 ---
 

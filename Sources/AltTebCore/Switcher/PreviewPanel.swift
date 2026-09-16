@@ -62,7 +62,7 @@ final class PreviewPanel {
         borderView.layer?.cornerRadius = Style.cornerRadius + Style.borderWidth
         borderView.autoresizesSubviews = true
 
-        // 창 크기에 맞춰 채운다. 캡처는 창 비율 그대로라 왜곡되지 않는다.
+        // 같은 시점의 그림과 자리일 때 축 늘림이 맞으므로, 표시·크기 추적 전에 비율을 검증한다.
         imageView.imageScaling = .scaleAxesIndependently
         imageView.wantsLayer = true
         imageView.layer?.cornerRadius = Style.cornerRadius

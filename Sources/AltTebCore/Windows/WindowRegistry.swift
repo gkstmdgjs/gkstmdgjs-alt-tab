@@ -28,6 +28,7 @@ public final class WindowRegistry {
 
     /// 시작 2초 뒤에 한 번 도는 재확인. `stop()`이 취소한다.
     private var followUpScan: Task<Void, Never>?
+    private var recheckTasks: [pid_t: Task<Void, Never>] = [:]
 
     public init() {}
 
@@ -47,7 +48,7 @@ public final class WindowRegistry {
         followUpScan = Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.followUpScanDelay)
             guard !Task.isCancelled else { return }
-            self?.rescanAll()
+            self?.rescanAll(isRecheck: true)
         }
     }
 
@@ -56,6 +57,8 @@ public final class WindowRegistry {
     public func stop() {
         followUpScan?.cancel()
         followUpScan = nil
+        for task in recheckTasks.values { task.cancel() }
+        recheckTasks.removeAll()
 
         let center = NSWorkspace.shared.notificationCenter
         for token in workspaceTokens {
@@ -67,36 +70,78 @@ public final class WindowRegistry {
     // MARK: - 스캔
 
     /// 전체 스캔. 시작할 때와 그 2초 뒤에만 돈다 — 평소 갱신은 AX 알림이 맡는다.
-    private func rescanAll() {
+    private func rescanAll(isRecheck: Bool = false) {
         for app in AccessibilitySource.switchableApplications() {
             notifications.startObserving(pid: app.processIdentifier)
         }
-        apply(scanned: AccessibilitySource.allWindows(), scope: nil)
+        if isRecheck { Log.windows.debug("시작 후 전체 재확인 스캔") }
+        // 시작 직후의 불확실성은 기존 전체 재확인이 맡아 pid 재확인과 중복되지 않게 한다.
+        apply(scanned: AccessibilitySource.allWindows(), scope: nil, isRecheck: true)
 
         Log.windows.info("전체 스캔 완료 — 창 \(self.windows.count)개")
         // 중복·누락을 따질 때만 필요한 상세 목록이라 debug로 둔다.
         Log.windows.debug("\(self.scanSummary(), privacy: .public)")
     }
 
-    private func rescan(pid: pid_t) {
+    /// 한 앱만 다시 훑는다.
+    ///
+    /// **빈 결과도 그대로 반영해야 닫힌 창이 목록에서 사라진다.** 무시하면 같은 창을 다시 열 때
+    /// 새 항목으로 쌓여 중복이 된다. 손접근성이 배경에서 잠깐 0개를 답하는 경우는 WindowServer
+    /// 폴백이 받아 준다. 다만 **답을 못 받은 창이 있으면 그 빈 결과는 완전한 목록이 아니므로**
+    /// `mergedWindows`가 삭제를 미룬다.
+    private func rescan(pid: pid_t, isRecheck: Bool = false) {
         guard let app = NSRunningApplication(processIdentifier: pid) else {
             removeWindows(ofPID: pid)
             return
         }
 
-        // 빈 결과도 그대로 반영해야 닫힌 창이 목록에서 사라진다. 무시하면 같은 창을 다시 열 때
-        // 새 항목으로 쌓여 중복이 된다. 백그라운드에서 손접근성이 잠깐 0개를 답하는 경우는
-        // WindowServer 폴백이 받아 준다.
-        apply(scanned: AccessibilitySource.entries(for: app), scope: pid)
+        apply(scanned: AccessibilitySource.entries(for: app), scope: pid, isRecheck: isRecheck)
     }
 
-    private func apply(scanned: [WindowInfo], scope pid: pid_t?) {
-        windows = MRUMerge.apply(
-            existing: windows,
-            scanned: scanned,
+    /// 스캔 결과를 기존 목록에 합친다. **판정하지 못한 앱의 창은 지우지 않는다.**
+    ///
+    /// 손접근성이 답을 주지 못한 창(`AXError` `.invalidUIElement`·`.cannotComplete`)을 "대상이
+    /// 아니다"로 읽으면 멀쩡한 창이 목록에서 조용히 사라진다 — 크롬이 탭·창을 만들 때 접근성
+    /// 노드를 갈아 끼우는 순간이 그렇다. 답을 못 받았으면 판정하지 않고 **직전 판정을 그대로 둔다.**
+    ///
+    /// 보존은 **앱 단위**다. 판정 불가 element에는 창 번호가 없어(실측) 기존 항목과 짝지을 신원이
+    /// 없기 때문이고, 그래서 부속 창 하나의 조회 실패가 그 앱의 삭제를 통째로 막는 대가를 진다.
+    /// 삭제만 미루고 **갱신은 막지 않는다** — 스캔에 잡힌 창의 제목·자리는 계속 최신으로 간다.
+    ///
+    /// 순수 함수로 둔 이유는 이 판정이 조용히 틀리기 때문이다. 시스템 없이 테스트한다.
+    nonisolated static func mergedWindows(
+        existing: [WindowInfo],
+        result: AccessibilitySource.ScanResult,
+        scope pid: pid_t?
+    ) -> [WindowInfo] {
+        let scannedIDs = Set(result.windows.map(\.id))
+        let preserved = existing.filter {
+            (pid == nil || $0.ownerPID == pid)
+                && result.undecidedPIDs.contains($0.ownerPID)
+                && !scannedIDs.contains($0.id)
+        }
+        return MRUMerge.apply(
+            existing: existing,
+            scanned: result.windows + preserved,
             identifiedBy: { $0.id },
             inScope: { pid == nil || $0.ownerPID == pid }
         )
+    }
+
+    private func apply(
+        scanned result: AccessibilitySource.ScanResult,
+        scope pid: pid_t?,
+        isRecheck: Bool = false
+    ) {
+        windows = Self.mergedWindows(existing: windows, result: result, scope: pid)
+        for pendingPID in Array(recheckTasks.keys) where pid == nil || pendingPID == pid {
+            if isRecheck || !result.undecidedPIDs.contains(pendingPID) { cancelRecheck(pid: pendingPID) }
+        }
+        for undecidedPID in result.undecidedPIDs {
+            scheduleRecheck(pid: undecidedPID, isRecheck: isRecheck) { [weak self] in
+                self?.rescan(pid: undecidedPID, isRecheck: true)
+            }
+        }
         recordDiscoveryOrder()
         for window in windows {
             // 앱 단위 항목은 감시할 창 자체가 없다.
@@ -104,6 +149,28 @@ public final class WindowRegistry {
             notifications.observeWindow(handle, pid: window.ownerPID)
         }
         notifyChange()
+    }
+
+    @discardableResult
+    func scheduleRecheck(
+        pid: pid_t,
+        isRecheck: Bool,
+        scan: @escaping @MainActor () -> Void
+    ) -> Task<Void, Never>? {
+        guard !isRecheck, recheckTasks[pid] == nil else { return nil }
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.followUpScanDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.recheckTasks[pid] = nil
+            Log.windows.debug("판정 불가 재확인 스캔 · pid \(pid)")
+            scan()
+        }
+        recheckTasks[pid] = task
+        return task
+    }
+
+    private func cancelRecheck(pid: pid_t) {
+        recheckTasks.removeValue(forKey: pid)?.cancel()
     }
 
     /// 어떤 소스로 잡힌 창인지까지 보여 준다. 목록이 이상할 때 원인을 좁히는 용도다.
@@ -146,6 +213,7 @@ public final class WindowRegistry {
     }
 
     private func removeWindows(ofPID pid: pid_t) {
+        cancelRecheck(pid: pid)
         let remaining = windows.filter { $0.ownerPID != pid }
         guard remaining.count != windows.count else { return }
         windows = remaining

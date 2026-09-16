@@ -8,7 +8,7 @@
 
 ![macOS](https://img.shields.io/badge/macOS-14+-black?style=flat-square&logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-102-success?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-153-success?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
 <!-- 스크린샷 자리 — ./Scripts/screenshot.sh 로 찍은 뒤 아래 두 줄의 주석을 벗기세요.

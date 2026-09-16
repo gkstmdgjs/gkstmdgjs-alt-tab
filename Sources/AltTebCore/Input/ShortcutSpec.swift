@@ -1,3 +1,4 @@
+import Carbon
 import CoreGraphics
 
 enum KeyCode {
@@ -27,5 +28,14 @@ public struct ShortcutSpec: Sendable, Equatable {
 
     func isHoldSatisfied(by flags: CGEventFlags) -> Bool {
         flags.intersection(Self.comparableModifiers).contains(holdModifiers)
+    }
+
+    static func carbonModifiers(from flags: CGEventFlags) -> UInt32 {
+        var modifiers: UInt32 = 0
+        if flags.contains(.maskAlternate) { modifiers |= UInt32(optionKey) }
+        if flags.contains(.maskCommand) { modifiers |= UInt32(cmdKey) }
+        if flags.contains(.maskControl) { modifiers |= UInt32(controlKey) }
+        if flags.contains(.maskShift) { modifiers |= UInt32(shiftKey) }
+        return modifiers
     }
 }

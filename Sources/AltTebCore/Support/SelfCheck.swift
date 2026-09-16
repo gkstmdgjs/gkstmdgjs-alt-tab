@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import ScreenCaptureKit
 
@@ -26,6 +27,18 @@ enum SelfCheck {
     /// 동시 캡처 비교에 쓸 창 수. alt-tab이 8-way로 돌리므로 같은 폭으로 잰다.
     private static let concurrentCaptureWidth = 8
 
+    /// 제공된 실측과 같은 창 크기·세 자리로 내용 잘림을 재현한다. 제품 경로에는 쓰지 않는다.
+    private static let captureProbeSize = CGSize(width: 1900, height: 1029)
+    private static let captureProbeOrigins: [(name: String, point: CGPoint)] = [
+        ("inside", CGPoint(x: 100, y: 100)),
+        ("spanning", CGPoint(x: 3004, y: 482)),
+        ("outside", CGPoint(x: 3549, y: 678))
+    ]
+    /// 화면 이동 뒤 합성기와 SCK 목록이 같은 자리를 보게 한 후 잰다.
+    private static let captureProbeSettlingTime: Duration = .milliseconds(500)
+    /// 같은 회차를 유지한 채 여러 번 재촬영해야 고정된 옛 자리 전달을 잡을 수 있다.
+    private static let previewProbeObservationTime: Duration = .seconds(3)
+
     static func outputPath(from arguments: [String]) -> String? {
         guard let index = arguments.firstIndex(of: argument),
               let path = arguments[safe: index + 1]
@@ -36,9 +49,35 @@ enum SelfCheck {
     static func run(writingTo path: String) async {
         setImageDirectory((path as NSString).deletingLastPathComponent)
 
+        if CommandLine.arguments.contains("--capture-probe") {
+            let report = await runCaptureProbe()
+            try? report.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
+            return
+        }
+
+        // 같은 창을 옮겨 대조할 때 다른 앱 캡처와 비용 측정이 끼어들지 않게 한다.
+        if let index = CommandLine.arguments.firstIndex(of: "--capture-window"),
+           let value = CommandLine.arguments[safe: index + 1], let windowID = CGWindowID(value) {
+            let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            var report = describeScreens()
+            for app in AccessibilitySource.switchableApplications() {
+                let lines = await describe(app, content: content, only: windowID)
+                report.append(contentsOf: lines)
+            }
+            try? report.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
+            return
+        }
+
+        let hotKey = HotKey()
+        let hotKeyRegistered = hotKey.register(Preferences.shared.shortcut) {}
+        defer { hotKey.unregister() }
+
         var report = ["# 캡처 경로 자가 진단", ""]
+        report.append(contentsOf: describeScreens())
         report.append("화면 기록 권한: \(PermissionGate.hasScreenRecording ? "있음" : "없음")")
         report.append("WindowServer 직접 캡처 가능: \(WindowServerCapture.isAvailable ? "예" : "아니오")")
+        report.append("보안 입력 시작 상태: \(IsSecureEventInputEnabled() ? "켜짐" : "꺼짐")")
+        report.append("핫키 등록: \(hotKeyRegistered ? "성공 (수신 성공과 별개)" : "실패 (탭 경로 유지)")")
         report.append("")
 
         let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
@@ -57,6 +96,13 @@ enum SelfCheck {
 
         report.append(contentsOf: await runStoreEndToEnd())
         report.append(contentsOf: dumpRawWindows())
+
+        report.append("## 핫키 실제 수신")
+        report.append("보안 입력 종료 상태: \(IsSecureEventInputEnabled() ? "켜짐" : "꺼짐")")
+        report.append("핫키 발동: \(hotKey.pressCount)회")
+        report.append(hotKey.pressCount == 0
+            ? "실제 수신 미검증 — 진단 중 입력을 관측하지 못했다. 등록 성공만으로 수신을 보장하지 않는다."
+            : "진단 중 콜백을 관측했다. 물리·주입 입력의 출처 및 보안 입력 중 확정 결과는 별도 대조가 필요하다.")
 
         try? report.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
     }
@@ -82,7 +128,7 @@ enum SelfCheck {
         var deadDetails: [String] = []
 
         for app in AccessibilitySource.switchableApplications() {
-            for window in AccessibilitySource.entries(for: app, snapshot: snapshot) {
+            for window in AccessibilitySource.entries(for: app, snapshot: snapshot).windows {
                 guard let handle = window.handle, let windowID = window.windowID else { continue }
 
                 switch AX.liveness(handle.element) {
@@ -174,8 +220,28 @@ enum SelfCheck {
             skipped: normal.isEmpty
         ))
 
+        lines.append(contentsOf: checkEventTapContracts())
         lines.append("")
         return lines
+    }
+
+    private static func checkEventTapContracts() -> [String] {
+        var count: UInt32 = 0
+        let counted = CGGetEventTapList(0, nil, &count)
+        var taps = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+        let listed = counted == .success && (count == 0 ||
+            CGGetEventTapList(count, &taps, &count) == .success)
+        let enabledCount = taps.prefix(Int(count)).filter(\.enabled).count
+        let elapsed = [CGEventType.keyDown, .flagsChanged].map {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
+        }
+        return [
+            check("이벤트 탭 목록 조회 응답 — enabled \(enabledCount)개 (건강 판정 아님)",
+                listed, skipped: false),
+            check("이벤트 탭 시스템 입력 경과 조회가 유한한 음이 아닌 값이다",
+                elapsed.allSatisfy { $0.isFinite && $0 >= 0 }, skipped: false),
+            "  참고: 정상 상태의 API 응답만 확인한다. 먹통 중 조회 독립성·재생성 후 수신 복구는 미검증이다.",
+        ]
     }
 
     private static func check(_ name: String, _ passed: Bool, skipped: Bool) -> String {
@@ -272,7 +338,7 @@ enum SelfCheck {
     private static func compareCaptureConcurrency() async -> [String] {
         var lines = ["## 동시 캡처 안전성", ""]
 
-        let targets = Array(AccessibilitySource.allWindows().compactMap(\.windowID).prefix(concurrentCaptureWidth))
+        let targets = Array(AccessibilitySource.allWindows().windows.compactMap(\.windowID).prefix(concurrentCaptureWidth))
         guard targets.count > 1 else {
             lines.append("  창이 부족해 비교할 수 없음")
             lines.append("")
@@ -333,7 +399,7 @@ enum SelfCheck {
     private static func runStoreEndToEnd() async -> [String] {
         let snapshot = WindowServerSnapshot()
         let windows = AccessibilitySource.switchableApplications()
-            .flatMap { AccessibilitySource.entries(for: $0, snapshot: snapshot) }
+            .flatMap { AccessibilitySource.entries(for: $0, snapshot: snapshot).windows }
 
         let store = ThumbnailStore()
         let started = ProcessInfo.processInfo.systemUptime
@@ -363,7 +429,7 @@ enum SelfCheck {
     /// 탭 개념이 없다. AX 창 수와 우리 목록 수가 얼마나 어긋나는지가 그 판단의 출발점이다.
     private static func describeAccessibility(of app: NSRunningApplication) -> String {
         let started = ProcessInfo.processInfo.systemUptime
-        let windows = AccessibilitySource.windows(of: app)
+        let windows = AccessibilitySource.windows(of: app).windows
         let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
@@ -377,10 +443,23 @@ enum SelfCheck {
             + "\(windows.count)\(hasTabGroup ? " · 탭그룹 있음" : "")"
     }
 
-    private static func describe(_ app: NSRunningApplication, content: SCShareableContent?) async -> [String] {
+    private static func describeScreens() -> [String] {
+        NSScreen.screens.enumerated().map { index, screen in
+            "화면 \(index + 1): AppKit \(screen.frame) · 배율 \(screen.backingScaleFactor)"
+        }
+    }
+
+    private static func describe(
+        _ app: NSRunningApplication,
+        content: SCShareableContent?,
+        only targetID: CGWindowID? = nil
+    ) async -> [String] {
         let pid = app.processIdentifier
         let name = app.localizedName ?? "?"
-        let serverWindows = WindowServerSnapshot().windows(of: app)
+        let serverWindows = WindowServerSnapshot().windows(of: app).filter {
+            targetID == nil || $0.windowID == targetID
+        }
+        if targetID != nil && serverWindows.isEmpty { return [] }
         let sckWindows = content?.windows.filter { $0.owningApplication?.processID == pid } ?? []
 
         var lines = ["## \(name) (pid \(pid))"]
@@ -398,34 +477,155 @@ enum SelfCheck {
             let inSCK = sckWindows.contains { $0.windowID == windowID }
 
             let started = ProcessInfo.processInfo.systemUptime
-            let image = WindowServerCapture.image(of: windowID)
+            let images = WindowServerCapture.images(of: windowID)
+            let image = images.first
             let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
             let viaSCK = await describeSCK(windowID: windowID, in: sckWindows)
+            let contained = NSScreen.screens.contains {
+                PreviewGeometry.isFullyContained(window.frame, in: AccessibilityGeometry.frame(from: $0.frame))
+            }
 
             lines.append(
-                "  창 \(windowID) \(Int(window.frame.width))x\(Int(window.frame.height))"
+                "  창 \(windowID) 자리 CG \(window.frame) | 포함 여부 \(contained)"
                     + " | SCK목록 \(inSCK ? "○" : "✗")"
                     + " | SCK캡처 \(viaSCK)"
                     + " | 직접캡처 \(describeSize(image)) (\(String(format: "%.1f", elapsed))ms)"
             )
+            lines.append("  직접캡처 배열 \(images.count)개: \(images.map { describeSize($0) }.joined(separator: ", "))")
+            for (index, captured) in images.enumerated() {
+                save(captured, named: "direct-\(windowID)-\(index)")
+            }
             if let image { save(image, named: "\(name)-\(windowID)") }
         }
         lines.append("")
         return lines
     }
 
-    private static func describeSCK(windowID: CGWindowID, in windows: [SCWindow]) async -> String {
+    private static func describeSCK(
+        windowID: CGWindowID, in windows: [SCWindow], prefix: String = ""
+    ) async -> String {
         guard let target = windows.first(where: { $0.windowID == windowID }) else { return "대상없음" }
 
-        let configuration = SCStreamConfiguration()
-        configuration.width = Int(target.frame.width)
-        configuration.height = Int(target.frame.height)
         let filter = SCContentFilter(desktopIndependentWindow: target)
-        let image = try? await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        )
-        return describeSize(image)
+        var results: [String] = []
+        for explicitSize in [false, true] {
+            let configuration = SCStreamConfiguration()
+            // 화면 밖의 내용과 창 자체를 대조하므로 화면 잘림·그림자는 제외한다.
+            configuration.ignoreGlobalClipSingleWindow = true
+            configuration.ignoreShadowsSingleWindow = true
+            configuration.showsCursor = false
+            if explicitSize {
+                configuration.width = Int(target.frame.width)
+                configuration.height = Int(target.frame.height)
+            }
+            let label = explicitSize ? "치수 지정" : "치수 미지정"
+            let started = ProcessInfo.processInfo.systemUptime
+            do {
+                let image = try await SCScreenshotManager.captureImage(
+                    contentFilter: filter, configuration: configuration)
+                save(image, named: "\(prefix)SCK-\(windowID)-\(explicitSize ? "sized" : "default")")
+                let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                results.append("\(label) \(describeSize(image)) 내용=\(CaptureQuality.hasContent(image)) \(String(format: "%.1f", elapsed))ms")
+            } catch {
+                results.append("\(label) 실패: \(error)")
+            }
+        }
+        return results.joined(separator: " / ")
+    }
+
+    /// 사용자 창의 내용·재생 상태를 바꾸지 않고 네 가장자리의 보존을 눈으로 대조한다.
+    private static func runCaptureProbe() async -> [String] {
+        let original = CGRect(origin: captureProbeOrigins[0].point, size: captureProbeSize)
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .resizable],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "AltTeb 캡처 검증 — 자동으로 닫힙니다"
+        window.setFrame(AccessibilityGeometry.frame(from: original), display: true)
+        populateCaptureProbe(window)
+        window.orderFront(nil)
+        defer {
+            window.setFrame(AccessibilityGeometry.frame(from: original), display: true)
+            window.close()
+        }
+
+        let windowID = CGWindowID(window.windowNumber)
+        var report = describeScreens()
+        report.append("시험 창 \(windowID) 원래 자리 CG \(original)")
+        let store = ThumbnailStore()
+        let anchor = NSWindow(contentRect: CGRect(x: 20, y: 20, width: 200, height: 40),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        anchor.isReleasedWhenClosed = false
+        let knownWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let preview = WindowPreview(thumbnails: store)
+        let observePreview = CommandLine.arguments.contains("--preview-probe")
+        if observePreview {
+            anchor.orderFront(nil)
+            let entry = WindowInfo(id: .window(windowID), windowID: windowID, handle: nil,
+                ownerPID: ProcessInfo.processInfo.processIdentifier, ownerName: "캡처 시험 창",
+                ownerBundleIdentifier: Bundle.main.bundleIdentifier, title: window.title,
+                isMinimized: false, frame: original)
+            // 회차 시작의 값 타입을 한 번만 넘긴다. 이후 이동은 refresh가 직접 따라잡아야 한다.
+            preview.update(to: entry, below: anchor)
+            report.append("미리보기 회차 시작 — WindowInfo.frame 고정 \(original), 설정 \(Preferences.shared.previewSelectedWindow)")
+        }
+        defer {
+            preview.finish(revealing: nil)
+            store.cancelLoading()
+            anchor.close()
+        }
+        for position in captureProbeOrigins {
+            guard !Task.isCancelled else { break }
+            let requested = CGRect(origin: position.point, size: captureProbeSize)
+            window.setFrame(AccessibilityGeometry.frame(from: requested), display: true)
+            try? await Task.sleep(for: captureProbeSettlingTime)
+            let actual = WindowServerSnapshot().frame(of: windowID)
+            report.append("\(position.name): 요청 \(requested) 실제 \(String(describing: actual))")
+            let images = WindowServerCapture.images(of: windowID)
+            report.append("직접캡처 배열 \(images.count)개: \(images.map { describeSize($0) }.joined(separator: ", "))")
+            for (index, image) in images.enumerated() {
+                save(image, named: "\(position.name)-direct-\(index)")
+            }
+            let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            report.append(await describeSCK(windowID: windowID, in: content?.windows ?? [],
+                                             prefix: "\(position.name)-"))
+            if observePreview {
+                try? await Task.sleep(for: previewProbeObservationTime)
+                for panel in NSApp.windows where !knownWindows.contains(ObjectIdentifier(panel)) && panel.isVisible {
+                    let imageView = panel.contentView?.subviews.compactMap { $0 as? NSImageView }.first
+                    var imageRect = CGRect.zero
+                    let image = imageView?.image?.cgImage(forProposedRect: &imageRect, context: nil, hints: nil)
+                    report.append("미리보기 \(position.name): visible=\(panel.isVisible) AppKit=\(panel.frame) 그림=\(describeSize(image))")
+                    if let image { save(image, named: "\(position.name)-preview") }
+                }
+            }
+        }
+        window.setFrame(AccessibilityGeometry.frame(from: original), display: true)
+        try? await Task.sleep(for: captureProbeSettlingTime)
+        report.append("복원 실제 CG \(String(describing: WindowServerSnapshot().frame(of: windowID)))")
+        report.append("시험 창은 defer에서 닫음. 사용자 창은 이동하지 않음.")
+        return report
+    }
+
+    private static func populateCaptureProbe(_ window: NSWindow) {
+        guard let view = window.contentView else { return }
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.darkGray.cgColor
+        let markerSize = CGSize(width: 240, height: 100)
+        let markers: [(String, NSColor, CGFloat, CGFloat)] = [
+            ("TOP LEFT", .systemRed, 0, view.bounds.height - markerSize.height),
+            ("TOP RIGHT", .systemBlue, view.bounds.width - markerSize.width, view.bounds.height - markerSize.height),
+            ("BOTTOM LEFT", .systemGreen, 0, 0),
+            ("BOTTOM RIGHT", .systemOrange, view.bounds.width - markerSize.width, 0)
+        ]
+        for (text, color, x, y) in markers {
+            let label = NSTextField(labelWithString: text)
+            label.frame = CGRect(origin: CGPoint(x: x, y: y), size: markerSize)
+            label.font = .monospacedSystemFont(ofSize: 26, weight: .bold)
+            label.textColor = .white
+            label.backgroundColor = color
+            label.drawsBackground = true
+            view.addSubview(label)
+        }
     }
 
     /// 걸러내기 전의 원본 창 목록.
@@ -439,7 +639,7 @@ enum SelfCheck {
         // 창을 내려 둔 앱까지 섞여 들어와 판정이 흐려진다.
         let snapshot = WindowServerSnapshot()
         let windowless = AccessibilitySource.switchableApplications().filter {
-            AccessibilitySource.entries(for: $0, snapshot: snapshot).allSatisfy { $0.windowID == nil }
+            AccessibilitySource.entries(for: $0, snapshot: snapshot).windows.allSatisfy { $0.windowID == nil }
         }
         guard !windowless.isEmpty else {
             lines.append("  창 없는 앱이 없음")

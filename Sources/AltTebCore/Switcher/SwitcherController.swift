@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 
 /// 키 입력을 받아 창 전환을 수행한다.
@@ -28,6 +29,12 @@ public final class SwitcherController {
     private var currentIndexInSnapshot = 0
     /// Shift를 "새로 누른" 순간만 잡기 위해 직전 상태를 기억한다.
     private var wasShiftDown = false
+    private var healthTask: Task<Void, Never>?
+    private let hotKey = HotKey()
+    private var shortcutObserver: NSObjectProtocol?
+    private var registeredShortcut: ShortcutSpec?
+    private var lastTapTriggerAt: Date?
+    private var lastHotKeyTriggerAt: Date?
 
     private lazy var eventTap = EventTap { [weak self] type, event in
         self?.handle(type: type, event: event) ?? .pass
@@ -39,11 +46,63 @@ public final class SwitcherController {
 
     @discardableResult
     public func start() -> Bool {
-        eventTap.start()
+        let started = eventTap.start()
+        startHotKey()
+        guard healthTask == nil else { return started }
+        healthTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(EventTapHealth.healthCheckInterval))
+                } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.checkEventTapHealth()
+            }
+        }
+        return started
     }
 
     public func stop() {
+        healthTask?.cancel()
+        healthTask = nil
+        if let shortcutObserver { NotificationCenter.default.removeObserver(shortcutObserver) }
+        shortcutObserver = nil
+        hotKey.unregister()
+        registeredShortcut = nil
+        lastTapTriggerAt = nil
+        lastHotKeyTriggerAt = nil
         eventTap.stop()
+    }
+
+    private func startHotKey() {
+        guard shortcutObserver == nil else { return }
+        // onChange는 메뉴바 표시가 소유한다. 저장 통지를 관찰해 그 콜백을 보존한다.
+        shortcutObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshHotKey() }
+        }
+        refreshHotKey()
+    }
+
+    private func refreshHotKey() {
+        let updated = shortcut
+        guard updated != registeredShortcut else { return }
+        hotKey.unregister()
+        registeredShortcut = updated
+        lastTapTriggerAt = nil
+        lastHotKeyTriggerAt = nil
+        hotKey.register(updated) { [weak self] in self?.handleHotKey() }
+    }
+
+    private func checkEventTapHealth() {
+        let deafChecks = eventTap.checkHealth()
+        guard deafChecks > 0 else { return }
+        if machine.isActive {
+            guard deafChecks >= EventTapHealth.deafChecksBeforeClosingSession else { return }
+            Log.input.notice("이벤트 탭 회차 취소 — 열린 채 귀먹어 닫고 다시 만든다")
+            apply(.cancelled)
+        }
+        eventTap.rebuild()
     }
 
     // MARK: - 이벤트 해석
@@ -70,6 +129,12 @@ public final class SwitcherController {
         // 오버레이 위쪽 클릭은 셀이 직접 처리하므로 건드리지 않는다.
         guard !presenter.containsDisplayPoint(event.location) else { return .pass }
 
+        Log.switcher.debug(
+            """
+            바깥 클릭으로 닫음 — 위치 \(Int(event.location.x), privacy: .public),\
+            \(Int(event.location.y), privacy: .public)
+            """
+        )
         apply(.cancelled)
         return .consume
     }
@@ -78,6 +143,7 @@ public final class SwitcherController {
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
 
         if machine.isActive, keyCode == KeyCode.escape {
+            Log.switcher.debug("Esc 로 닫음")
             return apply(.cancelled)
         }
 
@@ -85,7 +151,36 @@ public final class SwitcherController {
               shortcut.isHoldSatisfied(by: event.flags)
         else { return .pass }
 
+        let now = Date()
+        guard HotKeyGate.shouldAccept(.tap, now: now,
+            lastTapTriggerAt: lastTapTriggerAt, lastHotKeyTriggerAt: lastHotKeyTriggerAt)
+        else {
+            logDuplicate(from: .tap, now: now, otherAcceptedAt: lastHotKeyTriggerAt)
+            return .consume
+        }
+        lastTapTriggerAt = now
         return apply(.triggerPressed(reverse: event.flags.contains(.maskShift)))
+    }
+
+    private func handleHotKey() {
+        let now = Date()
+        guard HotKeyGate.shouldAccept(.hotKey, now: now,
+            lastTapTriggerAt: lastTapTriggerAt, lastHotKeyTriggerAt: lastHotKeyTriggerAt)
+        else {
+            logDuplicate(from: .hotKey, now: now, otherAcceptedAt: lastTapTriggerAt)
+            return
+        }
+        lastHotKeyTriggerAt = now
+        Log.input.notice("핫키로 트리거 — 보안 입력 \(IsSecureEventInputEnabled() ? "켜짐" : "꺼짐", privacy: .public)")
+        apply(.triggerPressed(reverse: false))
+    }
+
+    private func logDuplicate(from source: HotKeyGate.TriggerSource, now: Date, otherAcceptedAt: Date?) {
+        guard let otherAcceptedAt else { return }
+        let incoming = source == .tap ? "탭" : "핫키"
+        let accepted = source == .tap ? "핫키" : "탭"
+        let elapsed = Int(now.timeIntervalSince(otherAcceptedAt) * 1000)
+        Log.input.debug("트리거 무시 — \(incoming, privacy: .public) 입구, \(accepted, privacy: .public)이 \(elapsed, privacy: .public)ms 전에 처리함")
     }
 
     private func handleFlagsChanged(_ event: CGEvent) -> EventTap.Decision {
@@ -96,6 +191,8 @@ public final class SwitcherController {
         // 유지 키를 뗐다 — 선택 확정.
         guard shortcut.isHoldSatisfied(by: flags) else {
             if machine.isActive {
+                // 유지 키가 풀린 것이 사용자의 손인지 다른 곳에서 온 이벤트인지 로그로 가른다.
+                Log.switcher.debug("유지 키 풀림 — flags \(flags.rawValue, privacy: .public)")
                 apply(.holdReleased)
             }
             // 모디파이어 이벤트는 절대 삼키지 않는다. 삼키면 다른 앱이 추적하는

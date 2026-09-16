@@ -8,6 +8,35 @@ import ApplicationServices
 /// 받쳐 준다. 둘 다 빈손이면 앱 자체를 항목 하나로 세운다.
 @MainActor
 enum AccessibilitySource {
+    enum WindowVerdict: Equatable, Sendable {
+        case included
+        case excluded
+        case undecided
+    }
+
+    struct ScanResult: Sendable {
+        let windows: [WindowInfo]
+        // 전체 스캔을 평탄화해도 실패한 앱만 보존해야 하므로 Bool 대신 pid를 원본으로 둔다.
+        let undecidedPIDs: Set<pid_t>
+        var hasUndecided: Bool { !undecidedPIDs.isEmpty }
+
+        init(windows: [WindowInfo] = [], undecidedPIDs: Set<pid_t> = []) {
+            self.windows = windows
+            self.undecidedPIDs = undecidedPIDs
+        }
+
+        static func combining(_ results: [ScanResult]) -> ScanResult {
+            ScanResult(
+                windows: results.flatMap(\.windows),
+                undecidedPIDs: results.reduce(into: []) { $0.formUnion($1.undecidedPIDs) }
+            )
+        }
+
+        func replacingWindows(with windows: [WindowInfo]) -> ScanResult {
+            ScanResult(windows: windows, undecidedPIDs: undecidedPIDs)
+        }
+    }
+
     /// 응답이 없는 앱 하나 때문에 열거 전체가 멈추는 것을 막는 상한.
     /// 기본값 6초는 너무 길고, 반대로 너무 짧으면 바쁜 앱의 창이 통째로 누락된다.
     private static let messagingTimeoutSeconds: Float = 1.0
@@ -26,10 +55,10 @@ enum AccessibilitySource {
         NSWorkspace.shared.runningApplications.filter(isSwitchable)
     }
 
-    static func allWindows() -> [WindowInfo] {
+    static func allWindows() -> ScanResult {
         // 시스템 창 목록은 한 번만 조회해 앱들이 나눠 쓴다.
         let snapshot = WindowServerSnapshot()
-        return switchableApplications().flatMap { entries(for: $0, snapshot: snapshot) }
+        return ScanResult.combining(switchableApplications().map { entries(for: $0, snapshot: snapshot) })
     }
 
     /// 앱 하나가 목록에 기여하는 항목들.
@@ -45,20 +74,20 @@ enum AccessibilitySource {
     static func entries(
         for app: NSRunningApplication,
         snapshot: WindowServerSnapshot? = nil
-    ) -> [WindowInfo] {
+    ) -> ScanResult {
         // 단일 앱 재스캔도 이 함수를 지나므로 여기서 함께 판단한다.
         // 빈 결과를 돌려주면 이미 목록에 있던 항목이 정리되어, 메뉴바 앱으로 돌아간 뒤
         // 설정 창이 목록에 남는 일이 없다.
-        guard isSwitchable(app) else { return [] }
+        guard isSwitchable(app) else { return ScanResult() }
 
         let accessibilityWindows = windows(of: app)
-        guard accessibilityWindows.isEmpty else { return accessibilityWindows }
+        guard accessibilityWindows.windows.isEmpty else { return accessibilityWindows }
 
         let serverWindows = (snapshot ?? WindowServerSnapshot()).windows(of: app)
-        guard serverWindows.isEmpty else { return serverWindows }
+        guard serverWindows.isEmpty else { return accessibilityWindows.replacingWindows(with: serverWindows) }
 
-        guard Preferences.shared.showWindowlessApps else { return [] }
-        return [applicationEntry(for: app)]
+        guard Preferences.shared.showWindowlessApps else { return accessibilityWindows }
+        return accessibilityWindows.replacingWindows(with: [applicationEntry(for: app)])
     }
 
     private static func applicationEntry(for app: NSRunningApplication) -> WindowInfo {
@@ -75,7 +104,7 @@ enum AccessibilitySource {
         )
     }
 
-    static func windows(of app: NSRunningApplication) -> [WindowInfo] {
+    static func windows(of app: NSRunningApplication) -> ScanResult {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, messagingTimeoutSeconds)
 
@@ -86,22 +115,33 @@ enum AccessibilitySource {
             Log.windows.debug(
                 "\(app.localizedName ?? "?", privacy: .public): 창 조회 실패 (AXError \(status.rawValue))"
             )
-            return []
+            return ScanResult()
         }
 
-        let windows = elements.compactMap { makeWindowInfo(element: $0, app: app) }
+        var windows: [WindowInfo] = []
+        var undecidedCount = 0
+        for element in elements {
+            switch windowVerdict(element) {
+            case .included: windows.append(includedWindowInfo(element: element, app: app))
+            case .excluded: continue
+            case .undecided: undecidedCount += 1
+            }
+        }
         Log.windows.debug(
             """
             \(app.localizedName ?? "?", privacy: .public): \
-            AX \(elements.count) → 대상 \(windows.count)
+            AX \(elements.count) → 대상 \(windows.count) (판정 불가 \(undecidedCount)) · pid \(app.processIdentifier)
             """
         )
-        return windows
+        return ScanResult(windows: windows, undecidedPIDs: undecidedCount > 0 ? [app.processIdentifier] : [])
     }
 
     static func makeWindowInfo(element: AXUIElement, app: NSRunningApplication) -> WindowInfo? {
-        guard isSwitchable(element) else { return nil }
+        guard windowVerdict(element) == .included else { return nil }
+        return includedWindowInfo(element: element, app: app)
+    }
 
+    private static func includedWindowInfo(element: AXUIElement, app: NSRunningApplication) -> WindowInfo {
         let position: CGPoint? = AX.point(element, kAXPositionAttribute)
         let size: CGSize? = AX.size(element, kAXSizeAttribute)
         let handle = WindowHandle(element)
@@ -121,13 +161,57 @@ enum AccessibilitySource {
         )
     }
 
-    /// 전환 대상이 되는 "진짜 창"만 남긴다. 팝오버·툴팁·시트는 subrole로 걸러진다.
-    private static func isSwitchable(_ element: AXUIElement) -> Bool {
-        guard let subrole: String = AX.attribute(element, kAXSubroleAttribute) else {
-            // subrole을 노출하지 않는 앱(일부 Electron·Java 기반)은 role로 판단한다.
-            return AX.attribute(element, kAXRoleAttribute) == kAXWindowRole
+    nonisolated static func verdict(
+        subrole: (value: String?, error: AXError),
+        role: @autoclosure () -> (value: String?, error: AXError)
+    ) -> WindowVerdict {
+        if let name = subrole.value {
+            return name == kAXStandardWindowSubrole || name == kAXDialogSubrole ? .included : .excluded
         }
-        // 대화상자로 보고하는 앱이 적지 않다. 이걸 빼면 그 앱 창이 통째로 사라진다.
-        return subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole
+        guard !isUnanswered(subrole.error) else { return .undecided }
+        let fallback = role()
+        if let name = fallback.value { return name == kAXWindowRole ? .included : .excluded }
+        return isUnanswered(fallback.error) ? .undecided : .excluded
+    }
+
+    nonisolated private static func isUnanswered(_ error: AXError) -> Bool {
+        error == .invalidUIElement || error == .cannotComplete
+    }
+
+    private static func windowVerdict(_ element: AXUIElement) -> WindowVerdict {
+        let subrole: (value: String?, error: AXError) = AX.attributeResult(element, kAXSubroleAttribute)
+        var role: (value: String?, error: AXError)?
+        func readRole() -> (value: String?, error: AXError) {
+            let result: (value: String?, error: AXError) = AX.attributeResult(element, kAXRoleAttribute)
+            role = result
+            return result
+        }
+        let result = verdict(subrole: subrole, role: readRole())
+        if result != .included { logExclusion(element, subrole: subrole, role: role, verdict: result) }
+        return result
+    }
+
+    /// 목록에서 뺀 이유를 남긴다.
+    ///
+    /// 조회 실패와 진짜 부속 창이 로그에서 같아 보이면 **멀쩡한 창이 빠진 것을 알아챌 수 없다.**
+    /// 크롬 새 창이 간헐적으로 목록에 안 뜨는 것을 이 구분 없이는 추적하지 못했다.
+    private static func logExclusion(
+        _ element: AXUIElement,
+        subrole: (value: String?, error: AXError),
+        role: (value: String?, error: AXError)?,
+        verdict: WindowVerdict
+    ) {
+        func describe(_ result: (value: String?, error: AXError)) -> String {
+            result.value ?? "없음(AXError \(result.error.rawValue))"
+        }
+        let windowID = WindowIdentity.windowID(of: element).map(String.init) ?? "없음"
+        let label = verdict == .undecided ? "판정 불가" : "제외"
+        Log.windows.debug(
+            """
+            \(label, privacy: .public) 창 \(windowID, privacy: .public): \
+            subrole \(describe(subrole), privacy: .public) · \
+            role \(role.map(describe) ?? "안 물음", privacy: .public)
+            """
+        )
     }
 }
